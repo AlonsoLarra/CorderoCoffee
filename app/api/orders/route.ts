@@ -5,6 +5,7 @@ import {
   getEmailVerificationErrorMessage,
   isEmailVerified,
 } from "@/lib/supabase/email-verification";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type { CreateOrderRequest } from "@/lib/types/checkout";
 import type { PaymentMethod, PickupType } from "@/lib/types/domain";
@@ -74,7 +75,12 @@ export async function POST(request: Request) {
     return badRequest("No hay productos validos para procesar.");
   }
 
-  const supabase = createSupabaseServerClient();
+  // The session client is used only to read who is signed in. Every database
+  // read and write below uses the server-only admin client, because customers
+  // and guests no longer have direct write access to orders, order items,
+  // shifts, cash movements or loyalty events.
+  const authClient = createSupabaseServerClient();
+  const supabase = createSupabaseAdminClient();
 
   // Block orders if no shift is open
   const { data: activeShift } = await supabase
@@ -124,7 +130,7 @@ export async function POST(request: Request) {
 
   const {
     data: { user },
-  } = await supabase.auth.getUser();
+  } = await authClient.auth.getUser();
 
   if (user && !isEmailVerified(user)) {
     return NextResponse.json({ error: getEmailVerificationErrorMessage() }, { status: 403 });
@@ -154,6 +160,69 @@ export async function POST(request: Request) {
   if (typedMenuItems.length !== uniqueItemIds.length) {
     return badRequest("Uno o mas productos no estan disponibles.");
   }
+
+  const priceByItem = new Map(typedMenuItems.map((item) => [item.id, Number(item.price)]));
+  const subtotal = normalizedLines.reduce(
+    (sum, line) => sum + (priceByItem.get(line.itemId) ?? 0) * line.quantity,
+    0,
+  );
+
+  // Discount codes and points are checked here on the server. The amounts the
+  // browser sends are ignored, so a customer can't pick their own discount.
+  let discountCodeId: string | null = null;
+  let codeDiscount = 0;
+  if (user && payload.discountCodeId) {
+    const { data: rawCode } = await supabase
+      .from("discount_codes")
+      .select("id, type, value, max_uses, used_count, expires_at, is_active")
+      .eq("id", payload.discountCodeId)
+      .maybeSingle();
+    const code = rawCode as unknown as {
+      id: string;
+      type: "percent" | "fixed";
+      value: number;
+      max_uses: number | null;
+      used_count: number;
+      expires_at: string | null;
+      is_active: boolean;
+    } | null;
+
+    const usable =
+      code !== null &&
+      code.is_active &&
+      (!code.expires_at || new Date(code.expires_at) >= new Date()) &&
+      (code.max_uses === null || code.used_count < code.max_uses);
+
+    if (!code || !usable) {
+      return badRequest("El código de descuento ya no es válido.");
+    }
+
+    codeDiscount =
+      code.type === "percent"
+        ? Math.round(((subtotal * Number(code.value)) / 100) * 100) / 100
+        : Math.min(Number(code.value), subtotal);
+    discountCodeId = code.id;
+  }
+
+  // Loyalty points: 1 point = 1 unit of currency (same as the checkout
+  // screen), capped by the balance and by what is
+  // left to pay after the code discount.
+  let pointsRedeemed = 0;
+  if (user && payload.pointsRedeemed && payload.pointsRedeemed > 0) {
+    const { data: profileData } = await supabase
+      .from("profiles")
+      .select("reward_points")
+      .eq("id", user.id)
+      .maybeSingle();
+    const profile = profileData as unknown as { reward_points: number } | null;
+    const remaining = Math.max(0, Math.floor(subtotal - codeDiscount));
+    pointsRedeemed = Math.max(
+      0,
+      Math.min(Math.floor(Number(payload.pointsRedeemed)), profile?.reward_points ?? 0, remaining),
+    );
+  }
+
+  const discountAmount = Math.round((codeDiscount + pointsRedeemed) * 100) / 100;
 
   // Validate stock availability with an optimistic fast-path check (good UX),
   // then atomically reserve stock in the database to prevent race conditions
@@ -204,8 +273,6 @@ export async function POST(request: Request) {
     reservedItems.push(item.id);
   }
 
-  const priceByItem = new Map(typedMenuItems.map((item) => [item.id, Number(item.price)]));
-
   const pickupTime =
     payload.pickupType === "agendar" && payload.scheduledPickupAt
       ? new Date(payload.scheduledPickupAt).toISOString()
@@ -222,18 +289,6 @@ export async function POST(request: Request) {
     };
   };
 
-  // Validate loyalty points redemption
-  let pointsRedeemed = 0;
-  if (user && payload.pointsRedeemed && payload.pointsRedeemed > 0) {
-    const { data: profileData } = await supabase
-      .from("profiles")
-      .select("reward_points")
-      .eq("id", user.id)
-      .maybeSingle();
-    const profile = profileData as unknown as { reward_points: number } | null;
-    pointsRedeemed = Math.min(payload.pointsRedeemed, profile?.reward_points ?? 0);
-  }
-
   const { data: createdOrder, error: orderError } = (await ordersTable
     .insert({
       user_id: user?.id ?? null,
@@ -243,8 +298,8 @@ export async function POST(request: Request) {
       payment_method: payload.paymentMethod,
       pickup_time: pickupTime,
       notes: payload.notes?.trim() ? payload.notes.trim().slice(0, 500) : null,
-      discount_code_id: payload.discountCodeId ?? null,
-      discount_amount: payload.discountAmount ?? 0,
+      discount_code_id: discountCodeId,
+      discount_amount: discountAmount,
       points_redeemed: pointsRedeemed,
       shift_id: typedActiveShift.id,
     })
@@ -283,9 +338,7 @@ export async function POST(request: Request) {
 
   // Update shift cash tracking for cash payments
   if (payload.paymentMethod === "cash") {
-    const orderTotal = normalizedLines.reduce((sum, line) => {
-      return sum + (priceByItem.get(line.itemId) ?? 0) * line.quantity;
-    }, 0) - (payload.discountAmount ?? 0);
+    const orderTotal = Math.max(0, subtotal - discountAmount);
 
     const currentBalance = Number(typedActiveShift.opening_cash) + Number(typedActiveShift.cash_sales_total) - Number(typedActiveShift.total_cash_drops);
     const newBalance = currentBalance + orderTotal;
@@ -365,13 +418,13 @@ export async function POST(request: Request) {
   }
 
   // Increment discount code usage
-  if (payload.discountCodeId) {
+  if (discountCodeId) {
     void (async () => {
       try {
         const { data: codeData } = await supabase
           .from("discount_codes")
           .select("used_count")
-          .eq("id", payload.discountCodeId!)
+          .eq("id", discountCodeId!)
           .maybeSingle();
         const code = codeData as unknown as { used_count: number } | null;
         if (code) {
@@ -380,7 +433,7 @@ export async function POST(request: Request) {
           };
           await discountTable
             .update({ used_count: (code.used_count ?? 0) + 1 })
-            .eq("id", payload.discountCodeId!);
+            .eq("id", discountCodeId!);
         }
       } catch {
         // non-blocking
