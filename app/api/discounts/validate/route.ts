@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 
 // POST /api/discounts/validate — validate a discount code and return the discount
@@ -26,7 +27,10 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Código requerido." }, { status: 400 });
   }
 
-  const { data: rawCode } = await supabase
+  // Customers can no longer read discount_codes directly, so the lookup uses
+  // the server-only admin client. Only the matching code is returned.
+  const admin = createSupabaseAdminClient();
+  const { data: rawCode } = await admin
     .from("discount_codes")
     .select("*")
     .eq("code", payload.code.trim().toUpperCase())
